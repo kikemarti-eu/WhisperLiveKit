@@ -1,0 +1,39 @@
+# WhisperLiveKit Dependencies
+# Core dependencies from setup.py
+fastapi>=0.116.1
+librosa>=0.11.0
+soundfile>=0.13.1
+faster-whisper>=1.1.1
+uvicorn>=0.35.0
+websockets>=15.0.1
+
+# Optional dependencies for diarization
+# diart
+
+# Optional dependencies for VAC (Voice Activity Controller)
+# torch
+
+# Optional dependencies for sentence-based buffer trimming
+# mosestokenizer
+# wtpsplit
+# tokenize_uk
+
+# Optional dependencies for alternative Whisper backends
+# whisper
+# whisper-timestamped
+# mlx-whisper
+# openai
+
+# Optional dependencies for SimulStreaming
+# torch
+# tqdm
+# tiktoken
+# numpy<2.0.0
+# triton>=2.0.0,<3;platform_machine=="x86_64" and sys_platform=="linux" or sys_platform=="linux2"
+
+# Development dependencies
+# -e .
+
+# Note: This requirements.txt is based on the setup.py dependencies.
+# To install with all optional dependencies, use:
+# pip install -e .[diarization,vac,sentence,whisper,whisper-timestamped,mlx-whisper,openai,simulstreaming]

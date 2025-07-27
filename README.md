@@ -229,6 +229,43 @@ WhisperLiveKit offers extensive configuration options:
 3. **Processing**: Server decodes audio with FFmpeg and streams into the model for transcription
 4. **Real-time Output**: Partial transcriptions appear immediately in light gray (the 'aperçu') and finalized text appears in normal color
 
+## 🏥 Health Monitoring
+
+WhisperLiveKit includes built-in health monitoring endpoints:
+
+### Health Check Endpoints
+
+- **`GET /health`** - Basic health check for load balancers and monitoring
+- **`GET /status`** - Detailed status with transcription engine information
+
+### Example Usage
+
+```bash
+# Basic health check
+curl http://localhost:8001/health
+
+# Detailed status
+curl http://localhost:8001/status
+
+# Test with provided scripts
+python3 test_healthcheck.py
+./test_healthcheck.sh
+```
+
+### Health Check Response
+
+```json
+{
+  "status": "healthy",
+  "timestamp": "2024-01-15T10:30:45.123456",
+  "service": "whisperlivekit",
+  "version": "0.2.2",
+  "transcription_engine": "initialized"
+}
+```
+
+For detailed documentation, see [HEALTHCHECK.md](HEALTHCHECK.md).
+
 ## 🚀 Deployment Guide
 
 To deploy WhisperLiveKit in production:
