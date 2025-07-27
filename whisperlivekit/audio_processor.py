@@ -5,6 +5,9 @@ import math
 import logging
 import traceback
 from datetime import timedelta
+from enum import Enum
+from abc import ABC, abstractmethod
+from typing import Optional
 from whisperlivekit.timed_objects import ASRToken
 from whisperlivekit.whisper_streaming_custom.whisper_online import online_factory
 from whisperlivekit.core import TranscriptionEngine
@@ -16,6 +19,251 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 SENTINEL = object() # unique sentinel object for end of stream marker
+
+class ProcessingMode(Enum):
+    FFMPEG = "ffmpeg"
+    PCM16_DIRECT = "pcm16_direct"
+
+class AudioSourceState(Enum):
+    STOPPED = "stopped"
+    STARTING = "starting" 
+    RUNNING = "running"
+    RESTARTING = "restarting"
+    FAILED = "failed"
+
+class AudioSource(ABC):
+    """Abstract base class for audio input sources."""
+    
+    def __init__(self, sample_rate: int = 16000, channels: int = 1):
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.state = AudioSourceState.STOPPED
+        self._state_lock = asyncio.Lock()
+    
+    @abstractmethod
+    async def start(self) -> bool:
+        """Start the audio source."""
+        pass
+    
+    @abstractmethod
+    async def stop(self):
+        """Stop the audio source."""
+        pass
+    
+    @abstractmethod
+    async def write_data(self, data: bytes) -> bool:
+        """Write audio data to the source."""
+        pass
+    
+    @abstractmethod
+    async def read_data(self, size: int) -> Optional[bytes]:
+        """Read processed audio data from the source."""
+        pass
+    
+    @abstractmethod
+    async def get_state(self) -> AudioSourceState:
+        """Get current state of the audio source."""
+        pass
+
+class PCM16DirectSource(AudioSource):
+    """Direct PCM16 audio source that processes data without FFmpeg."""
+    
+    def __init__(self, sample_rate: int = 16000, channels: int = 1):
+        super().__init__(sample_rate, channels)
+        self._input_queue = asyncio.Queue(maxsize=50)  # Buffer up to 50 chunks
+        self._output_queue = asyncio.Queue(maxsize=20)
+        self._processor_task: Optional[asyncio.Task] = None
+        self._pcm_buffer = bytearray()
+        self._bytes_per_sec = sample_rate * 2  # 16-bit = 2 bytes per sample
+        self._max_bytes_per_sec = self._bytes_per_sec * 5  # 5 seconds max
+        
+    async def start(self) -> bool:
+        async with self._state_lock:
+            if self.state != AudioSourceState.STOPPED:
+                logger.warning(f"PCM16DirectSource already running in state: {self.state}")
+                return False
+            self.state = AudioSourceState.STARTING
+        
+        try:
+            self._processor_task = asyncio.create_task(self._process_pcm_data())
+            
+            async with self._state_lock:
+                self.state = AudioSourceState.RUNNING
+            
+            logger.info("PCM16DirectSource started.")
+            return True
+        except Exception as e:
+            logger.error(f"Error starting PCM16DirectSource: {e}")
+            async with self._state_lock:
+                self.state = AudioSourceState.FAILED
+            return False
+    
+    async def stop(self):
+        async with self._state_lock:
+            if self.state == AudioSourceState.STOPPED:
+                return
+            self.state = AudioSourceState.STOPPED
+        
+        # Signal processor to stop
+        try:
+            await self._input_queue.put(None)  # None signals end
+        except asyncio.QueueFull:
+            pass
+        
+        if self._processor_task:
+            self._processor_task.cancel()
+            try:
+                await self._processor_task
+            except asyncio.CancelledError:
+                pass
+            self._processor_task = None
+        
+        logger.info("PCM16DirectSource stopped.")
+    
+    async def write_data(self, data: bytes) -> bool:
+        async with self._state_lock:
+            if self.state != AudioSourceState.RUNNING:
+                logger.warning(f"Cannot write, PCM16DirectSource state: {self.state}")
+                return False
+        
+        try:
+            self._input_queue.put_nowait(data)
+            return True
+        except asyncio.QueueFull:
+            logger.warning("PCM16DirectSource input queue full, dropping data")
+            return False
+    
+    async def read_data(self, size: int) -> Optional[bytes]:
+        async with self._state_lock:
+            if self.state != AudioSourceState.RUNNING:
+                return None
+        
+        try:
+            data = await asyncio.wait_for(self._output_queue.get(), timeout=5.0)
+            return data
+        except asyncio.TimeoutError:
+            logger.warning("PCM16DirectSource read timeout.")
+            return None
+        except Exception as e:
+            logger.error(f"Error reading from PCM16DirectSource: {e}")
+            return None
+    
+    async def get_state(self) -> AudioSourceState:
+        async with self._state_lock:
+            return self.state
+    
+    async def _process_pcm_data(self):
+        """Background task that processes PCM16 data and creates chunks."""
+        try:
+            while True:
+                try:
+                    # Get input data
+                    data = await self._input_queue.get()
+                    if data is None:  # Stop signal
+                        break
+                    
+                    # Add to buffer
+                    self._pcm_buffer.extend(data)
+                    
+                    # Process chunks while we have enough data
+                    while len(self._pcm_buffer) >= self._bytes_per_sec:
+                        # Prevent buffer from growing too large
+                        if len(self._pcm_buffer) > self._max_bytes_per_sec:
+                            logger.warning(
+                                f"PCM16 buffer too large: {len(self._pcm_buffer) / self._bytes_per_sec:.2f}s"
+                            )
+                        
+                        # Extract chunk and put in output queue
+                        chunk_size = min(self._max_bytes_per_sec, len(self._pcm_buffer))
+                        chunk = bytes(self._pcm_buffer[:chunk_size])
+                        self._pcm_buffer = self._pcm_buffer[chunk_size:]
+                        
+                        try:
+                            self._output_queue.put_nowait(chunk)
+                        except asyncio.QueueFull:
+                            logger.warning("PCM16DirectSource output queue full, dropping chunk")
+                
+                except Exception as e:
+                    logger.error(f"Error in PCM16DirectSource processor: {e}")
+                    break
+        
+        except asyncio.CancelledError:
+            logger.info("PCM16DirectSource processor task cancelled.")
+        except Exception as e:
+            logger.error(f"Fatal error in PCM16DirectSource processor: {e}")
+
+class FFmpegAudioSource(AudioSource):
+    """Wrapper around FFmpegManager to implement AudioSource interface."""
+    
+    def __init__(self, sample_rate: int = 16000, channels: int = 1):
+        super().__init__(sample_rate, channels)
+        self._ffmpeg_manager = FFmpegManager(sample_rate, channels)
+    
+    async def start(self) -> bool:
+        async with self._state_lock:
+            if self.state != AudioSourceState.STOPPED:
+                logger.warning(f"FFmpegAudioSource already running in state: {self.state}")
+                return False
+            self.state = AudioSourceState.STARTING
+        
+        success = await self._ffmpeg_manager.start()
+        
+        async with self._state_lock:
+            if success:
+                self.state = AudioSourceState.RUNNING
+            else:
+                self.state = AudioSourceState.FAILED
+        
+        return success
+    
+    async def stop(self):
+        async with self._state_lock:
+            if self.state == AudioSourceState.STOPPED:
+                return
+            self.state = AudioSourceState.STOPPED
+        
+        await self._ffmpeg_manager.stop()
+    
+    async def write_data(self, data: bytes) -> bool:
+        async with self._state_lock:
+            if self.state != AudioSourceState.RUNNING:
+                logger.warning(f"Cannot write, FFmpegAudioSource state: {self.state}")
+                return False
+        
+        return await self._ffmpeg_manager.write_data(data)
+    
+    async def read_data(self, size: int) -> Optional[bytes]:
+        async with self._state_lock:
+            if self.state != AudioSourceState.RUNNING:
+                return None
+        
+        return await self._ffmpeg_manager.read_data(size)
+    
+    async def get_state(self) -> AudioSourceState:
+        async with self._state_lock:
+            return self.state
+    
+    async def get_ffmpeg_state(self) -> FFmpegState:
+        """Get the underlying FFmpeg state for compatibility."""
+        return await self._ffmpeg_manager.get_state()
+    
+    async def restart(self) -> bool:
+        """Restart the FFmpeg process."""
+        async with self._state_lock:
+            if self.state == AudioSourceState.RESTARTING:
+                logger.warning("Restart already in progress.")
+                return False
+            self.state = AudioSourceState.RESTARTING
+        
+        success = await self._ffmpeg_manager.restart()
+        
+        async with self._state_lock:
+            if success:
+                self.state = AudioSourceState.RUNNING
+            else:
+                self.state = AudioSourceState.FAILED
+        
+        return success
 
 def format_time(seconds: float) -> str:
     """Format seconds as HH:MM:SS."""
@@ -37,6 +285,14 @@ class AudioProcessor:
         
         # Audio processing settings
         self.args = models.args
+        self.input_format = kwargs.get('input_format', 'webm').lower()
+        
+        # Determine processing mode
+        if self.input_format == 'pcm16':
+            self.processing_mode = ProcessingMode.PCM16_DIRECT
+        else:
+            self.processing_mode = ProcessingMode.FFMPEG
+        
         self.sample_rate = 16000
         self.channels = 1
         self.samples_per_sec = int(self.sample_rate * self.args.min_chunk_size)
@@ -65,17 +321,20 @@ class AudioProcessor:
         self.tokenizer = models.tokenizer
         self.diarization = models.diarization
         
-        self.ffmpeg_manager = FFmpegManager(
-            sample_rate=self.sample_rate,
-            channels=self.channels
-        )
+        # Create audio source based on processing mode
+        self.audio_source = self._create_audio_source()
+        
+        # Legacy compatibility and error handling
+        self.ffmpeg_manager = self.audio_source if isinstance(self.audio_source, FFmpegAudioSource) else None
+        self._ffmpeg_error = None
         
         async def handle_ffmpeg_error(error_type: str):
             logger.error(f"FFmpeg error: {error_type}")
             self._ffmpeg_error = error_type
         
-        self.ffmpeg_manager.on_error_callback = handle_ffmpeg_error
-        self._ffmpeg_error = None
+        # Set error callback if using FFmpeg
+        if self.ffmpeg_manager:
+            self.ffmpeg_manager._ffmpeg_manager.on_error_callback = handle_ffmpeg_error
         
         self.transcription_queue = asyncio.Queue() if self.args.transcription else None
         self.diarization_queue = asyncio.Queue() if self.args.diarization else None
@@ -91,6 +350,15 @@ class AudioProcessor:
         # Initialize transcription engine if enabled
         if self.args.transcription:
             self.online = online_factory(self.args, models.asr, models.tokenizer)
+
+    def _create_audio_source(self) -> AudioSource:
+        """Factory method to create appropriate audio source based on processing mode."""
+        if self.processing_mode == ProcessingMode.PCM16_DIRECT:
+            return PCM16DirectSource(self.sample_rate, self.channels)
+        elif self.processing_mode == ProcessingMode.FFMPEG:
+            return FFmpegAudioSource(self.sample_rate, self.channels)
+        else:
+            raise ValueError(f"Unsupported processing mode: {self.processing_mode}")
 
     def convert_pcm_to_float(self, pcm_buffer):
         """Convert PCM buffer in s16le format to normalized NumPy array."""
@@ -156,22 +424,22 @@ class AudioProcessor:
             self.full_transcription = self.last_response_content = ""
             self.beg_loop = time()
 
-    async def ffmpeg_stdout_reader(self):
-        """Read audio data from FFmpeg stdout and process it."""
+    async def audio_source_reader(self):
+        """Read audio data from the audio source and process it."""
         beg = time()
         
         while True:
             try:
-                # Check if FFmpeg is running
-                state = await self.ffmpeg_manager.get_state()
-                if state == FFmpegState.FAILED:
-                    logger.error("FFmpeg is in FAILED state, cannot read data")
+                # Check if audio source is running
+                state = await self.audio_source.get_state()
+                if state == AudioSourceState.FAILED:
+                    logger.error("AudioSource is in FAILED state, cannot read data")
                     break
-                elif state == FFmpegState.STOPPED:
-                    logger.info("FFmpeg is stopped")
+                elif state == AudioSourceState.STOPPED:
+                    logger.info("AudioSource is stopped")
                     break
-                elif state != FFmpegState.RUNNING:
-                    logger.warning(f"FFmpeg is in {state} state, waiting...")
+                elif state != AudioSourceState.RUNNING:
+                    logger.warning(f"AudioSource is in {state} state, waiting...")
                     await asyncio.sleep(0.5)
                     continue
                 
@@ -180,14 +448,14 @@ class AudioProcessor:
                 buffer_size = max(int(32000 * elapsed_time), 4096)
                 beg = current_time
 
-                chunk = await self.ffmpeg_manager.read_data(buffer_size)
+                chunk = await self.audio_source.read_data(buffer_size)
                         
                 if not chunk:
                     if self.is_stopping:
-                        logger.info("FFmpeg stdout closed, stopping.")
+                        logger.info("AudioSource closed, stopping.")
                         break
                     else:
-                        # No data available, but not stopping - FFmpeg might be restarting
+                        # No data available, but not stopping - AudioSource might be restarting
                         await asyncio.sleep(0.1)
                         continue
                     
@@ -218,7 +486,7 @@ class AudioProcessor:
                         await asyncio.sleep(0.1)
                     
             except Exception as e:
-                logger.warning(f"Exception in ffmpeg_stdout_reader: {e}")
+                logger.warning(f"Exception in audio_source_reader: {e}")
                 logger.warning(f"Traceback: {traceback.format_exc()}")
                 # Try to recover by waiting a bit
                 await asyncio.sleep(1)
@@ -227,7 +495,7 @@ class AudioProcessor:
                 if self.is_stopping:
                     break
         
-        logger.info("FFmpeg stdout processing finished. Signaling downstream processors.")
+        logger.info("AudioSource processing finished. Signaling downstream processors.")
         if self.args.transcription and self.transcription_queue:
             await self.transcription_queue.put(SENTINEL)
             logger.debug("Sentinel put into transcription_queue.")
@@ -346,20 +614,23 @@ class AudioProcessor:
         """Format processing results for output."""
         while True:
             try:
-                ffmpeg_state = await self.ffmpeg_manager.get_state()
-                if ffmpeg_state == FFmpegState.FAILED and self._ffmpeg_error:
-                    yield {
-                        "status": "error",
-                        "error": f"FFmpeg error: {self._ffmpeg_error}",
-                        "lines": [],
-                        "buffer_transcription": "",
-                        "buffer_diarization": "",
-                        "remaining_time_transcription": 0,
-                        "remaining_time_diarization": 0
-                    }
-                    self._ffmpeg_error = None
-                    await asyncio.sleep(1)
-                    continue
+                # Check for FFmpeg-specific errors (only for FFmpeg mode)
+                if (self.processing_mode == ProcessingMode.FFMPEG and 
+                    isinstance(self.audio_source, FFmpegAudioSource)):
+                    ffmpeg_state = await self.audio_source.get_ffmpeg_state()
+                    if ffmpeg_state == FFmpegState.FAILED and self._ffmpeg_error:
+                        yield {
+                            "status": "error",
+                            "error": f"FFmpeg error: {self._ffmpeg_error}",
+                            "lines": [],
+                            "buffer_transcription": "",
+                            "buffer_diarization": "",
+                            "remaining_time_transcription": 0,
+                            "remaining_time_diarization": 0
+                        }
+                        self._ffmpeg_error = None
+                        await asyncio.sleep(1)
+                        continue
                 
                 # Get current state
                 state = await self.get_current_state()
@@ -477,13 +748,15 @@ class AudioProcessor:
         self.all_tasks_for_cleanup = []
         processing_tasks_for_watchdog = []
 
-        success = await self.ffmpeg_manager.start()
+        # Start the audio source
+        success = await self.audio_source.start()
         if not success:
-            logger.error("Failed to start FFmpeg manager")
+            source_type = "FFmpeg" if self.processing_mode == ProcessingMode.FFMPEG else "PCM16DirectSource"
+            logger.error(f"Failed to start {source_type}")
             async def error_generator():
                 yield {
                     "status": "error", 
-                    "error": "FFmpeg failed to start. Please check that FFmpeg is installed.",
+                    "error": f"{source_type} failed to start. Please check configuration.",
                     "lines": [],
                     "buffer_transcription": "",
                     "buffer_diarization": "",
@@ -491,6 +764,11 @@ class AudioProcessor:
                     "remaining_time_diarization": 0
                 }
             return error_generator()
+        
+        if self.processing_mode == ProcessingMode.PCM16_DIRECT:
+            logger.info(f"Using PCM16 direct processing mode")
+        else:
+            logger.info(f"Using FFmpeg processing mode")
 
         if self.args.transcription and self.online:
             self.transcription_task = asyncio.create_task(self.transcription_processor())
@@ -502,7 +780,8 @@ class AudioProcessor:
             self.all_tasks_for_cleanup.append(self.diarization_task)
             processing_tasks_for_watchdog.append(self.diarization_task)
         
-        self.ffmpeg_reader_task = asyncio.create_task(self.ffmpeg_stdout_reader())
+        # Always create audio source reader task (works for both FFmpeg and PCM16)
+        self.ffmpeg_reader_task = asyncio.create_task(self.audio_source_reader())
         self.all_tasks_for_cleanup.append(self.ffmpeg_reader_task)
         processing_tasks_for_watchdog.append(self.ffmpeg_reader_task)
 
@@ -527,14 +806,16 @@ class AudioProcessor:
                         else:
                             logger.info(f"{task_name} completed normally.")
                 
-                # Check FFmpeg status through the manager
-                ffmpeg_state = await self.ffmpeg_manager.get_state()
-                if ffmpeg_state == FFmpegState.FAILED:
-                    logger.error("FFmpeg is in FAILED state, notifying results formatter")
-                    # FFmpeg manager will handle its own recovery
-                elif ffmpeg_state == FFmpegState.STOPPED and not self.is_stopping:
-                    logger.warning("FFmpeg unexpectedly stopped, attempting restart")
-                    await self.ffmpeg_manager.restart()
+                # Check AudioSource status and handle FFmpeg-specific recovery
+                if (self.processing_mode == ProcessingMode.FFMPEG and 
+                    isinstance(self.audio_source, FFmpegAudioSource)):
+                    ffmpeg_state = await self.audio_source.get_ffmpeg_state()
+                    if ffmpeg_state == FFmpegState.FAILED:
+                        logger.error("FFmpeg is in FAILED state, notifying results formatter")
+                        # FFmpeg manager will handle its own recovery
+                    elif ffmpeg_state == FFmpegState.STOPPED and not self.is_stopping:
+                        logger.warning("FFmpeg unexpectedly stopped, attempting restart")
+                        await self.audio_source.restart()
                     
             except asyncio.CancelledError:
                 logger.info("Watchdog task cancelled.")
@@ -553,30 +834,44 @@ class AudioProcessor:
         if created_tasks:
             await asyncio.gather(*created_tasks, return_exceptions=True)
         logger.info("All processing tasks cancelled or finished.")
-        await self.ffmpeg_manager.stop()
-        logger.info("FFmpeg manager stopped.")
+        
+        # Stop the audio source 
+        await self.audio_source.stop()
+        if self.processing_mode == ProcessingMode.FFMPEG:
+            logger.info("FFmpeg audio source stopped.")
+        else:
+            logger.info("PCM16 direct audio source stopped.")
         if self.args.diarization and hasattr(self, 'diarization') and hasattr(self.diarization, 'close'):
             self.diarization.close()
         logger.info("AudioProcessor cleanup complete.")
 
 
-    async def process_audio(self, message):
-        """Process incoming audio data."""
+    async def process_message(self, message):
+        """Process incoming audio data through the appropriate audio source."""
         if not message:
             logger.info("Empty audio message received, initiating stop sequence.")
             self.is_stopping = True
-            # Signal FFmpeg manager to stop accepting data
-            await self.ffmpeg_manager.stop()
+            # Signal audio source to stop accepting data
+            await self.audio_source.stop()
             return
 
         if self.is_stopping:
             logger.warning("AudioProcessor is stopping. Ignoring incoming audio.")
             return
 
-        success = await self.ffmpeg_manager.write_data(message)
+        success = await self.audio_source.write_data(message)
         if not success:
-            ffmpeg_state = await self.ffmpeg_manager.get_state()
-            if ffmpeg_state == FFmpegState.FAILED:
-                logger.error("FFmpeg is in FAILED state, cannot process audio")
+            source_state = await self.audio_source.get_state()
+            if source_state == AudioSourceState.FAILED:
+                logger.error("AudioSource is in FAILED state, cannot process audio")
             else:
-                logger.warning("Failed to write audio data to FFmpeg")
+                logger.warning("Failed to write audio data to AudioSource")
+                
+    # Legacy methods for backward compatibility
+    async def process_audio(self, message):
+        """Legacy method - redirects to process_message."""
+        await self.process_message(message)
+
+    async def process_pcm16_direct(self, pcm_data: bytes):
+        """Legacy method - redirects to process_message."""
+        await self.process_message(pcm_data)

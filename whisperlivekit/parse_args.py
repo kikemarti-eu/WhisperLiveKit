@@ -150,6 +150,13 @@ def parse_args():
     )
     parser.add_argument("--ssl-certfile", type=str, help="Path to the SSL certificate file.", default=None)
     parser.add_argument("--ssl-keyfile", type=str, help="Path to the SSL private key file.", default=None)
+    parser.add_argument(
+        "--input-format",
+        type=str,
+        default="webm",
+        choices=["webm", "pcm16"],
+        help="Input audio format for WebSocket streaming. 'webm' uses FFmpeg conversion, 'pcm16' processes raw PCM16 data directly.",
+    )
 
     # SimulStreaming-specific arguments
     simulstreaming_group = parser.add_argument_group('SimulStreaming arguments (only used with --backend simulstreaming)')

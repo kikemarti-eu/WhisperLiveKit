@@ -284,6 +284,13 @@
                 <label for="websocketInput">WebSocket URL:</label>
                 <input id="websocketInput" type="text" />
             </div>
+            <div>
+                <label for="audioFormatSelector">Audio Format:</label>
+                <select id="audioFormatSelector">
+                    <option value="webm" selected>WebM/Opus (Browser)</option>
+                    <option value="pcm16">PCM16 (Raw Audio)</option>
+                </select>
+            </div>
         </div>
     </div>
 
@@ -298,6 +305,7 @@
         let recorder = null;
         let chunkDuration = 1000;
         let websocketUrl = "ws://localhost:8000/asr";
+        let audioFormat = "webm";
         let userClosing = false;
         let startTime = null;
         let timerInterval = null;
@@ -317,6 +325,7 @@
         const recordButton = document.getElementById("recordButton");
         const chunkSelector = document.getElementById("chunkSelector");
         const websocketInput = document.getElementById("websocketInput");
+        const audioFormatSelector = document.getElementById("audioFormatSelector");
         const linesTranscriptDiv = document.getElementById("linesTranscript");
         const timerElement = document.querySelector(".timer");
 
@@ -339,6 +348,11 @@
             }
             websocketUrl = urlValue;
             statusText.textContent = "WebSocket URL updated. Ready to connect.";
+        });
+
+        audioFormatSelector.addEventListener("change", () => {
+            audioFormat = audioFormatSelector.value;
+            statusText.textContent = `Audio format set to ${audioFormat}. Ready to connect.`;
         });
 
         function setupWebSocket() {
